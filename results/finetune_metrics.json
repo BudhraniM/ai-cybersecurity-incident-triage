@@ -1,0 +1,12 @@
+{
+  "base_model": "distilbert/distilbert-base-uncased",
+  "saved_model_dir": "models\\pipeline1_finetuned",
+  "train_samples": 200,
+  "val_samples": 36,
+  "train_runtime_sec": 74.308,
+  "test_samples": 59,
+  "test_accuracy": 0.8983,
+  "test_weighted_f1": 0.8986,
+  "test_runtime_sec": 1.13,
+  "test_avg_ms_per_item": 19.16
+}

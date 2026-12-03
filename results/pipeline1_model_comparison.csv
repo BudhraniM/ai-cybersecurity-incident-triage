@@ -1,0 +1,5 @@
+stage,model_id,task,test_samples,accuracy,weighted_f1,runtime_sec,avg_ms_per_item
+Pretrained (Zero-Shot),MoritzLaurer/DeBERTa-v3-small-mnli-fever-docnli-ling-2c,zero-shot-classification,59,0.4915,0.3686,3.238,54.89
+Pretrained (Zero-Shot),typeform/distilbert-base-uncased-mnli,zero-shot-classification,59,0.5932,0.5946,2.43,41.18
+Pretrained (Zero-Shot),FacebookAI/roberta-large-mnli,zero-shot-classification,59,0.678,0.6667,15.798,267.76
+Fine-Tuned,models\pipeline1_finetuned,text-classification,59,0.9322,0.9324,1.19,20.17
