@@ -1,7 +1,7 @@
 from collections.abc import Mapping
 import logging
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 from datasets import load_dataset
 import pandas as pd
 import streamlit as st
@@ -16,6 +16,7 @@ DATASET_SPLIT = "train"
 
 FINETUNED_P1_DIR = Path("models/pipeline1_finetuned")
 FALLBACK_P1_MODEL = "typeform/distilbert-base-uncased-mnli"
+HF_P1_MODEL_ID = "BudhraniM/ai-incident-direction-distilbert"
 DEFAULT_P2_MODEL = "typeform/distilbert-base-uncased-mnli"
 P1_COMPARISON_CSV = Path("results/pipeline1_model_comparison.csv")
 
@@ -28,7 +29,6 @@ P2_HYPOTHESIS_TEMPLATE = (
     "The primary operational response domain for this security incident is {}."
 )
 
-# Dictionaries chosen for O(1) lookup of domain descriptions and triage playbooks
 RESPONSE_DOMAINS: Dict[str, str] = {
     "Fraud, Deepfake & Scam Mitigation": (
         "financial fraud, deepfake impersonation, romance or investment scams,"
@@ -125,15 +125,11 @@ def get_device_index() -> int:
   return 0 if torch.cuda.is_available() else -1
 
 
-HF_P1_MODEL_ID = "BudhraniM/ai-incident-direction-distilbert"
-
-
 @st.cache_resource(show_spinner="Loading Pipeline 1 model...")
 def load_pipeline1() -> Tuple[Any, str, bool]:
   """Load fine-tuned Pipeline 1 model from Hugging Face Hub, local dir, or fallback."""
   device = get_device_index()
 
-  # 1. Primary: Fine-tuned model hosted on Hugging Face Hub
   try:
     clf = pipeline(
         task="text-classification",
@@ -148,7 +144,6 @@ def load_pipeline1() -> Tuple[Any, str, bool]:
         exc,
     )
 
-  # 2. Secondary: Local fine-tuned folder (if present on disk)
   resolved_dir = FINETUNED_P1_DIR.resolve()
   if resolved_dir.exists() and resolved_dir.is_dir():
     try:
@@ -165,7 +160,6 @@ def load_pipeline1() -> Tuple[Any, str, bool]:
           exc,
       )
 
-  # 3. Last-resort fallback: Zero-shot NLI
   clf = pipeline(
       task="zero-shot-classification",
       model=FALLBACK_P1_MODEL,
@@ -218,7 +212,6 @@ def predict_pipeline1(
   if is_finetuned:
     raw = clf(text, truncation=True, top_k=None)
     items = list(raw) if isinstance(raw, list) else []
-    # Flatten if nested list is returned
     if items and isinstance(items[0], list):
       items = list(items[0])
 
@@ -290,204 +283,3 @@ def predict_pipeline2(
   best_label = desc_to_label.get(str(labels[0]), str(labels[0]))
   best_score = round(float(scores[0]), 4)
   needs_review = best_score < review_threshold
-  playbook = RESPONSE_PLAYBOOK.get(
-      best_label,
-      {
-          "lead_team": "Security Operations & Risk",
-          "action": (
-              "Review manually and assign to the appropriate response owner."
-          ),
-      },
-  )
-
-  return {
-      "domain": best_label,
-      "confidence": best_score,
-      "needs_manual_review": needs_review,
-      "lead_team": playbook["lead_team"],
-      "action": playbook["action"],
-      "scores": top_scores_map,
-  }
-
-
-def render_benchmarks_tab() -> None:
-  """Display saved Pipeline 1 benchmark metrics if available."""
-  st.subheader("Pipeline 1 Model Benchmark Summary")
-  st.caption(
-      "Evaluated on the held-out test split of `karlabouzeid/ai-security-incidents`"
-      " (`incidents` config, `direction` target)."
-  )
-  if P1_COMPARISON_CSV.exists():
-    try:
-      bench_df = pd.read_csv(P1_COMPARISON_CSV)
-      st.dataframe(bench_df, use_container_width=True, hide_index=True)
-    except Exception as exc:
-      st.warning(f"Could not read {P1_COMPARISON_CSV}: {exc}")
-  else:
-    st.info(
-        "Run `compare_p1.py` to generate `results/pipeline1_model_comparison.csv`"
-        " and view full comparison metrics here."
-    )
-
-
-def main() -> None:
-  st.set_page_config(
-      page_title=APP_TITLE,
-      page_icon="🛡️",
-      layout="wide",
-  )
-
-  st.title(APP_TITLE)
-  st.write(
-      "Two-pipeline security incident triage for enterprise risk and SOC"
-      " workflows: **Pipeline 1** classifies incident direction (`with-ai` vs."
-      " `on-ai`), and **Pipeline 2** maps zero-shot operational response"
-      " domains, playbooks, and human-review flags."
-  )
-
-  # Sidebar configuration
-  with st.sidebar:
-    st.header("Triage Controls")
-    org_name = st.text_input(
-        "Organization Context",
-        value="Enterprise Security & Risk Team",
-    )
-    review_threshold = st.slider(
-        "Pipeline 2 Manual Review Threshold",
-        min_value=0.25,
-        max_value=0.80,
-        value=DEFAULT_REVIEW_THRESHOLD,
-        step=0.05,
-        help=(
-            "Zero-shot NLI scores across 4 domains sit lower than fine-tuned"
-            " binary scores; incidents below this threshold are flagged for"
-            " analyst review."
-        ),
-    )
-
-    st.divider()
-    st.subheader("Preset Incident Selector")
-    presets = load_preset_incidents()
-    preset_titles = [
-        f"{idx + 1}. {item['title'][:65]}" for idx, item in enumerate(presets)
-    ]
-    selected_idx = st.selectbox(
-        "Load a sample incident",
-        options=range(len(presets)),
-        format_func=lambda i: preset_titles[i],
-    )
-    load_clicked = st.button("Apply Preset to Form", use_container_width=True)
-
-  # Initialize session state for form fields
-  if "title_input" not in st.session_state or load_clicked:
-    chosen = presets[selected_idx]
-    st.session_state["title_input"] = chosen["title"]
-    st.session_state["summary_input"] = chosen["summary"]
-    st.session_state["vector_input"] = chosen["vector"]
-
-  tab_triage, tab_benchmarks = st.tabs(["Incident Triage", "Model Benchmarks"])
-
-  with tab_triage:
-    col_input, col_output = st.columns([1.05, 1.15], gap="large")
-
-    with col_input:
-      st.subheader("Incident Details")
-      title_val = st.text_input("Incident Title", key="title_input")
-      summary_val = st.text_area(
-          "Incident Summary",
-          key="summary_input",
-          height=140,
-      )
-      vector_val = st.text_input(
-          "Attack / Threat Vector (Optional)",
-          key="vector_input",
-      )
-      run_btn = st.button(
-          "Run Two-Pipeline Triage",
-          type="primary",
-          use_container_width=True,
-      )
-
-    with col_output:
-      st.subheader(f"Triage Assessment — {org_name}")
-      combined_text = build_incident_text(title_val, summary_val, vector_val)
-
-      if not combined_text:
-        st.info(
-            "Enter an incident title or summary (or apply a preset from the"
-            " sidebar) and click **Run Two-Pipeline Triage**."
-        )
-      elif run_btn or "last_triage_result" in st.session_state:
-        if run_btn:
-          try:
-            p1_clf, p1_name, p1_is_ft = load_pipeline1()
-            p2_clf = load_pipeline2(DEFAULT_P2_MODEL)
-
-            p1_res = predict_pipeline1(p1_clf, p1_is_ft, combined_text)
-            p2_res = predict_pipeline2(p2_clf, combined_text, review_threshold)
-
-            st.session_state["last_triage_result"] = {
-                "p1_name": p1_name,
-                "p1": p1_res,
-                "p2": p2_res,
-                "threshold": review_threshold,
-            }
-          except Exception as exc:
-            logging.error("Triage execution failed: %s", exc)
-            st.error(f"Could not complete triage run: {exc}")
-            return
-
-        payload = st.session_state.get("last_triage_result")
-        if payload:
-          p1_res = payload["p1"]
-          p2_res = payload["p2"]
-          active_thresh = float(payload.get("threshold", review_threshold))
-
-          m1, m2, m3 = st.columns(3)
-          m1.metric(
-              "Pipeline 1 Direction",
-              str(p1_res["direction"]),
-              f"Conf: {p1_res['confidence']:.4f}",
-          )
-          m2.metric(
-              "Pipeline 2 Response Domain",
-              str(p2_res["domain"]),
-              f"Conf: {p2_res['confidence']:.4f}",
-          )
-          m3.metric(
-              "Analyst Review (< {:.2f})".format(active_thresh),
-              "Required" if p2_res["needs_manual_review"] else "Auto-Routed",
-          )
-
-          st.caption(f"Pipeline 1 Model: `{payload['p1_name']}`")
-
-          if p2_res["needs_manual_review"]:
-            st.warning(
-                f"Flagged for **Manual Review** because Pipeline 2 zero-shot"
-                f" confidence (`{p2_res['confidence']:.4f}`) is below"
-                f" `{active_thresh:.2f}`."
-            )
-          else:
-            st.success(
-                f"Confidence (`{p2_res['confidence']:.4f}`) meets or exceeds"
-                f" `{active_thresh:.2f}`; suggested routing is ready for"
-                " verification."
-            )
-
-          st.markdown("**Recommended Playbook**")
-          st.write(f"- **Lead Function:** {p2_res['lead_team']}")
-          st.write(f"- **Suggested Action:** {p2_res['action']}")
-
-          with st.expander("Pipeline Score Breakdown"):
-            st.write("**Pipeline 1 Class Scores:**", p1_res["scores"])
-            st.write(
-                "**Pipeline 2 Response Domain Scores:**",
-                p2_res["scores"],
-            )
-
-  with tab_benchmarks:
-    render_benchmarks_tab()
-
-
-if __name__ == "__main__":
-  main()
