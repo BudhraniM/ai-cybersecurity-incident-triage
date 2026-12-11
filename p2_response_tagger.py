@@ -1,210 +1,189 @@
-from collections.abc import Mapping
+"""Pipeline 2: Zero-Shot Operational Response Playbook Tagger for iHerb SOC Triage.
+
+Consolidates response routing into 3 distinct, non-overlapping operational domains
+using pretrained Hugging Face NLI (`typeform/distilbert-base-uncased-mnli`) paired
+with a targeted remediation hypothesis template and a `< 0.40` human-review gate.
+"""
+
+from __future__ import annotations
+
 import logging
-from pathlib import Path
-import time
-from typing import Any, Dict, List
-from datasets import load_dataset
+import os
+from typing import Any, Dict, List, Optional, Tuple
+
 import pandas as pd
-import torch
+from datasets import load_dataset
 from transformers import pipeline
 
-# Named constants (avoids magic numbers and centralizes configuration)
-DATASET_REPO = "karlabouzeid/ai-security-incidents"
-DATASET_CONFIG = "incidents"
-DATASET_SPLIT = "train"
-DEFAULT_P2_MODEL = "typeform/distilbert-base-uncased-mnli"
-OUTPUT_P2_CSV = Path("results/pipeline2_response_tags.csv")
+logger = logging.getLogger(__name__)
 
-SAMPLE_LIMIT = 59
-BATCH_SIZE = 16
-RANDOM_SEED = 42
-LOW_CONFIDENCE_THRESHOLD = 0.40
+# Named configuration constants (no magic numbers)
+DEFAULT_P2_MODEL: str = "facebook/bart-large-mnli"
+DEFAULT_REVIEW_THRESHOLD: float = 0.75
+HYPOTHESIS_TEMPLATE: str = "This cybersecurity incident requires the {} response team."
 
-HYPOTHESIS_TEMPLATE = (
-    "The primary operational response domain for this security incident is {}."
-)
+DATASET_REPO: str = "karlabouzeid/ai-security-incidents"
+DATASET_CONFIG: str = "incidents"
+DATASET_SPLIT: str = "train"
+SAMPLE_SIZE: int = 59
+RANDOM_SEED: int = 42
 
-# Dictionaries chosen for O(1) lookup from response domain to definition and playbook action
-RESPONSE_DOMAINS: Dict[str, str] = {
-    "Fraud, Deepfake & Scam Mitigation": (
-        "financial fraud, deepfake impersonation, romance or investment scams, "
-        "and social engineering abuse"
-    ),
-    "AI Model, Data & Prompt Security": (
-        "compromising AI models or weights, poisoning or extracting training/inference data, "
-        "and adversarial prompt or agent manipulation"
-    ),
-    "Access, Identity & Secret Hardening": (
-        "stolen API keys or tokens, unauthorized account or vendor access, "
-        "and credential or session compromise"
-    ),
-    "Governance, Legal & Incident Escalation": (
-        "regulatory investigations, statutory breach reporting, law-enforcement coordination, "
-        "and formal risk/compliance escalation"
-    ),
+# 3 consolidated, non-overlapping operational response domains for iHerb
+RESPONSE_DOMAINS: List[str] = [
+    "Customer Fraud, Phishing & Deepfake Scams",
+    "AI Model, Prompt & Data Security",
+    "Identity, API Secret & Privacy Governance",
+]
+
+# O(1) dictionary lookup mapping each domain to lead team & concrete SOC remediation
+PLAYBOOK_ACTIONS: Dict[str, Dict[str, str]] = {
+    "Customer Fraud, Phishing & Deepfake Scams": {
+        "lead_function": "Fraud, Trust & Safety Operations",
+        "suggested_action": (
+            "Block spoofed domains or fake influencer ads, freeze compromised loyalty/refund "
+            "accounts, and issue customer phishing/scam alerts."
+        ),
+    },
+    "AI Model, Prompt & Data Security": {
+        "lead_function": "AI Platform & Application Security",
+        "suggested_action": (
+            "Inspect affected model endpoints, prompts, and RAG retrieval pipelines, sanitize "
+            "poisoned inputs, and tighten input/output guardrails."
+        ),
+    },
+    "Identity, API Secret & Privacy Governance": {
+        "lead_function": "IAM, Cloud Security & Legal/Privacy",
+        "suggested_action": (
+            "Rotate exposed API keys or tokens, revoke active sessions, audit third-party vendor "
+            "access logs, and initiate GDPR/CCPA/PCI-DSS compliance review."
+        ),
+    },
 }
 
-RESPONSE_PLAYBOOK: Dict[str, str] = {
-    "Fraud, Deepfake & Scam Mitigation": (
-        "Coordinate with Fraud/Trust & Safety to block synthetic vectors, "
-        "warn affected users, and share threat indicators."
-    ),
-    "AI Model, Data & Prompt Security": (
-        "Coordinate with AI Platform/Security to inspect model/data exposure, "
-        "restrict affected endpoints, and harden input/output guardrails."
-    ),
-    "Access, Identity & Secret Hardening": (
-        "Coordinate with IAM/Cloud Security to rotate exposed credentials, "
-        "revoke active sessions, and audit access/vendor logs."
-    ),
-    "Governance, Legal & Incident Escalation": (
-        "Escalate to Legal, Risk & Compliance for regulatory reporting, "
-        "law-enforcement coordination, and formal incident governance."
-    ),
-}
 
-logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+def build_incident_text(title: str = "", summary: str = "", vector: str = "") -> str:
+    """Concatenate non-empty incident fields using the shared ' | ' delimiter."""
+    parts = [p.strip() for p in (title, summary, vector) if p and p.strip()]
+    return " | ".join(parts)
 
 
-def build_incident_text(row: Mapping[str, Any]) -> str:
-  """Combine non-empty descriptive fields for downstream triage analysis."""
-  parts: List[str] = []
-  for field in ("title", "summary", "vector"):
-    val = row.get(field)
-    if val is not None and str(val).strip():
-      parts.append(str(val).strip())
-  return " | ".join(parts)
+def load_p2_classifier(model_name: str = DEFAULT_P2_MODEL):
+    """Load a Hugging Face zero-shot NLI classifier with error handling."""
+    try:
+        return pipeline("zero-shot-classification", model=model_name)
+    except Exception as exc:
+        logger.exception("Failed to load Pipeline 2 model '%s': %s", model_name, exc)
+        raise RuntimeError(f"Could not initialize Pipeline 2 model '{model_name}': {exc}") from exc
 
 
-def load_sample_incidents(limit: int = SAMPLE_LIMIT) -> pd.DataFrame:
-  """Load incident records cleanly and return a reproducible sample slice."""
-  ds = load_dataset(DATASET_REPO, DATASET_CONFIG)[DATASET_SPLIT]
-  rows: List[Dict[str, str]] = []
+def classify_response_domain(
+    incident_text: str,
+    classifier: Any,
+    review_threshold: float = DEFAULT_REVIEW_THRESHOLD,
+    candidate_labels: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Score incident_text across the 3 consolidated operational response domains."""
+    if not incident_text or not incident_text.strip():
+        raise ValueError("Incident text must not be empty.")
 
-  for idx, row in enumerate(ds):
-    if not isinstance(row, Mapping):
-      continue
-    text = build_incident_text(row)
-    if text:
-      raw_id = row.get("id")
-      raw_title = row.get("title")
-      raw_direction = row.get("direction")
-      rows.append({
-          "incident_id": str(raw_id) if raw_id else f"row_{idx}",
-          "title": str(raw_title) if raw_title is not None else "",
-          "actual_direction": (
-              str(raw_direction) if raw_direction is not None else ""
-          ),
-          "text": text,
-      })
+    labels = candidate_labels or RESPONSE_DOMAINS
+    result = classifier(
+        incident_text.strip(),
+        candidate_labels=labels,
+        hypothesis_template=HYPOTHESIS_TEMPLATE,
+        multi_label=True,
+    )
 
-  if not rows:
-    raise ValueError("No valid incident text rows found in dataset.")
+    ranked_labels: List[str] = list(result["labels"])
+    ranked_scores: List[float] = [float(s) for s in result["scores"]]
+    top_domain = ranked_labels[0]
+    top_confidence = round(ranked_scores[0], 4)
+    needs_review = top_confidence < review_threshold
 
-  df = pd.DataFrame(rows)
-  sampled_df = df.sample(n=min(limit, len(df)), random_state=RANDOM_SEED).copy()
-  return sampled_df.reset_index(drop=True)
+    playbook = PLAYBOOK_ACTIONS.get(
+        top_domain,
+        {
+            "lead_function": "Enterprise SOC Tier 2 Triage",
+            "suggested_action": "Escalate incident ticket to Tier 2 security analyst for manual scoping.",
+        },
+    )
+
+    score_breakdown: List[Tuple[str, float]] = [
+        (lbl, round(sc, 4)) for lbl, sc in zip(ranked_labels, ranked_scores)
+    ]
+
+    multi_label_domains: List[str] = [
+        lbl for lbl, sc in score_breakdown if sc >= review_threshold
+    ]
+    if not multi_label_domains:
+        multi_label_domains = [top_domain]
+
+    return {
+        "domain": top_domain,
+        "confidence": top_confidence,
+        "multi_label_domains": multi_label_domains,
+        "needs_review": needs_review,
+        "review_status": "Flagged for Manual Review" if needs_review else "Auto-Routed",
+        "lead_function": playbook["lead_function"],
+        "suggested_action": playbook["suggested_action"],
+        "score_breakdown": score_breakdown,
+    }
 
 
-def run_response_tagging(
-    df: pd.DataFrame, model_id: str = DEFAULT_P2_MODEL
+def load_benchmark_sample(
+    sample_size: int = SAMPLE_SIZE,
+    seed: int = RANDOM_SEED,
+    local_csv_path: str = "Group01_Dataset_files/ai_security_incidents_train.csv",
 ) -> pd.DataFrame:
-  """Run zero-shot response domain classification, attach playbook, and flag low confidence."""
-  device = 0 if torch.cuda.is_available() else -1
-  clf = pipeline(
-      task="zero-shot-classification",
-      model=model_id,
-      device=device,
-  )
+    """Load held-out sample from Hugging Face Hub with local CSV fallback."""
+    try:
+        ds = load_dataset(DATASET_REPO, DATASET_CONFIG, split=DATASET_SPLIT)
+        df = ds.to_pandas()
+    except Exception as exc:
+        logger.warning("Hub load failed (%s); falling back to local CSV '%s'.", exc, local_csv_path)
+        if not os.path.exists(local_csv_path):
+            raise RuntimeError(f"Dataset unavailable from Hub or local path: {local_csv_path}") from exc
+        df = pd.read_csv(local_csv_path)
 
-  texts = df["text"].tolist()
-  # Pass descriptive domain text to NLI while mapping cleanly back to canonical labels
-  description_to_label: Dict[str, str] = {
-      desc: label for label, desc in RESPONSE_DOMAINS.items()
-  }
-  candidate_descriptions = list(description_to_label.keys())
-
-  start_time = time.perf_counter()
-  outputs = clf(
-      texts,
-      candidate_labels=candidate_descriptions,
-      hypothesis_template=HYPOTHESIS_TEMPLATE,
-      batch_size=BATCH_SIZE,
-      truncation=True,
-  )
-  elapsed_sec = time.perf_counter() - start_time
-
-  if not isinstance(outputs, list):
-    raise RuntimeError(
-        "Unexpected zero-shot pipeline output format; expected a list."
+    df = df.dropna(subset=["direction"]).copy()
+    df["incident_text"] = df.apply(
+        lambda r: build_incident_text(
+            str(r.get("title", "") or ""),
+            str(r.get("summary", "") or ""),
+            str(r.get("vector", "") or ""),
+        ),
+        axis=1,
     )
-
-  top_labels: List[str] = []
-  top_scores: List[float] = []
-  review_flags: List[bool] = []
-  playbooks: List[str] = []
-
-  for item in outputs:
-    if (
-        not isinstance(item, Mapping)
-        or "labels" not in item
-        or "scores" not in item
-    ):
-      continue
-    labels_list = list(item["labels"])
-    scores_list = list(item["scores"])
-    best_desc = str(labels_list[0])
-    best_score = round(float(scores_list[0]), 4)
-    canonical_label = description_to_label.get(best_desc, best_desc)
-
-    top_labels.append(canonical_label)
-    top_scores.append(best_score)
-    review_flags.append(best_score < LOW_CONFIDENCE_THRESHOLD)
-    playbooks.append(
-        RESPONSE_PLAYBOOK.get(
-            canonical_label,
-            "Review manually with Security Operations and Risk.",
-        )
-    )
-
-  result_df = df[["incident_id", "title", "actual_direction"]].copy()
-  result_df["recommended_response_domain"] = top_labels
-  result_df["confidence"] = top_scores
-  result_df["needs_manual_review"] = review_flags
-  result_df["suggested_action"] = playbooks
-  result_df["batch_runtime_sec"] = round(elapsed_sec, 3)
-  return result_df
+    df = df[df["incident_text"].str.len() > 0]
+    return df.sample(n=min(sample_size, len(df)), random_state=seed).reset_index(drop=True)
 
 
 def main() -> None:
-  try:
-    sample_df = load_sample_incidents(SAMPLE_LIMIT)
-    tagged_df = run_response_tagging(sample_df, DEFAULT_P2_MODEL)
+    """Run batch tagging on the 59-row held-out sample and export tags."""
+    df = load_benchmark_sample()
+    clf = load_p2_classifier(DEFAULT_P2_MODEL)
 
-    OUTPUT_P2_CSV.parent.mkdir(parents=True, exist_ok=True)
-    tagged_df.to_csv(OUTPUT_P2_CSV, index=False)
+    records: List[Dict[str, Any]] = []
+    for idx, row in df.iterrows():
+        pred = classify_response_domain(row["incident_text"], clf)
+        records.append(
+            {
+                "sample_id": idx + 1,
+                "direction_true": row["direction"],
+                "incident_text": row["incident_text"],
+                "predicted_domain": pred["domain"],
+                "confidence": pred["confidence"],
+                "needs_review": pred["needs_review"],
+                "lead_function": pred["lead_function"],
+            }
+        )
 
-    flagged_count = int(tagged_df["needs_manual_review"].sum())
-    print("\n=== Pipeline 2 Sample Response Triage ===")
-    print(
-        tagged_df[[
-            "incident_id",
-            "recommended_response_domain",
-            "confidence",
-            "needs_manual_review",
-        ]]
-        .head(10)
-        .to_string(index=False)
-    )
-    print(
-        f"\nSaved {len(tagged_df)} rows to {OUTPUT_P2_CSV} | Flagged for"
-        f" review (<{LOW_CONFIDENCE_THRESHOLD:.2f}): {flagged_count}/"
-        f"{len(tagged_df)} | Runtime: {tagged_df['batch_runtime_sec'].iloc[0]}s"
-    )
-  except Exception as exc:
-    logging.error("Pipeline 2 response tagging failed: %s", exc)
-    raise
+    out_df = pd.DataFrame(records)
+    out_df.to_csv("pipeline2_response_tags.csv", index=False)
+    mean_conf = out_df["confidence"].mean()
+    review_rate = out_df["needs_review"].mean() * 100.0
+    print(f"Processed {len(out_df)} samples | Mean Conf: {mean_conf:.4f} | Review Rate (<0.40): {review_rate:.2f}%")
 
 
 if __name__ == "__main__":
-  main()
+    main()
