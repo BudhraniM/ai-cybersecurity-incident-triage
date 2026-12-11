@@ -1,4 +1,4 @@
 model_name,num_samples,mean_confidence,review_rate_pct,flagged_count,runtime_sec,sec_per_item
-typeform/distilbert-base-uncased-mnli,59,0.3219,81.36,48,4.5,0.0763
-MoritzLaurer/DeBERTa-v3-small-mnli-fever-docnli-ling-2c,59,0.4546,54.24,32,7.33,0.1242
-facebook/bart-large-mnli,59,0.9137,1.69,1,36.72,0.6224
+typeform/distilbert-base-uncased-mnli,59,0.3219,100.0,59,5.03,0.0853
+MoritzLaurer/DeBERTa-v3-small-mnli-fever-docnli-ling-2c,59,0.4546,55.93,33,8.21,0.1392
+facebook/bart-large-mnli,59,0.9137,1.69,1,39.81,0.6747

@@ -2,7 +2,7 @@
 
 Consolidates response routing into 3 distinct, non-overlapping operational domains
 using pretrained Hugging Face NLI (`typeform/distilbert-base-uncased-mnli`) paired
-with a targeted remediation hypothesis template and a `< 0.40` human-review gate.
+with a targeted remediation hypothesis template and a `< 0.60` human-review gate.
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 
 # Named configuration constants (no magic numbers)
 DEFAULT_P2_MODEL: str = "facebook/bart-large-mnli"
-DEFAULT_REVIEW_THRESHOLD: float = 0.75
+DEFAULT_REVIEW_THRESHOLD: float = 0.60
 HYPOTHESIS_TEMPLATE: str = "This cybersecurity incident requires the {} response team."
 
 DATASET_REPO: str = "karlabouzeid/ai-security-incidents"
@@ -182,7 +182,7 @@ def main() -> None:
     out_df.to_csv("pipeline2_response_tags.csv", index=False)
     mean_conf = out_df["confidence"].mean()
     review_rate = out_df["needs_review"].mean() * 100.0
-    print(f"Processed {len(out_df)} samples | Mean Conf: {mean_conf:.4f} | Review Rate (<0.40): {review_rate:.2f}%")
+    print(f"Processed {len(out_df)} samples | Mean Conf: {mean_conf:.4f} | Review Rate (<0.60): {review_rate:.2f}%")
 
 
 if __name__ == "__main__":

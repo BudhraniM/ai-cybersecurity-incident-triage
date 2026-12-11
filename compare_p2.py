@@ -1,6 +1,6 @@
 """Compare 3 Pretrained Hugging Face Zero-Shot Models for Pipeline 2 (3 Consolidated Domains).
 
-Evaluates mean top-label confidence, < 0.40 human-review rate, and CPU inference runtime
+Evaluates mean top-label confidence, < 0.60 human-review rate, and CPU inference runtime
 on the 59-sample held-out set and saves results to `pipeline2_model_comparison.csv`.
 """
 
